@@ -1,0 +1,95 @@
+defmodule ExMqtt.Telemetry do
+  @moduledoc """
+  Telemetry instrumentation for `ExMqtt` using `:telemetry ~> 1.4`.
+
+  ## Events
+
+  ### Connection Lifecycle (`ExMqtt.Connection`)
+  - `[:ex_mqtt, :connection, :connect, :start]` - emitted when opening transport & sending CONNECT
+  - `[:ex_mqtt, :connection, :connected]` - emitted when CONNACK `:success` is received
+  - `[:ex_mqtt, :connection, :disconnected]` - emitted when the connection closes or is refused
+  - `[:ex_mqtt, :connection, :reconnect, :scheduled]` - emitted when an exponential-backoff reconnect timer is scheduled
+
+  ### Messaging & Subscriptions
+  - `[:ex_mqtt, :publish, :sent]` - emitted when an outbound PUBLISH is transmitted
+  - `[:ex_mqtt, :publish, :received]` - emitted when an inbound PUBLISH is delivered
+  - `[:ex_mqtt, :subscribe, :stop]` - emitted when SUBACK is received
+  - `[:ex_mqtt, :unsubscribe, :stop]` - emitted when UNSUBACK is received
+
+  ### Packets & Enhanced Authentication (MQTT 5.0)
+  - `[:ex_mqtt, :packet, :sent]` - emitted for every encoded MQTT control packet sent over the wire
+  - `[:ex_mqtt, :packet, :received]` - emitted for every decoded MQTT control packet received
+  - `[:ex_mqtt, :auth, :sent]` - emitted when an outbound MQTT 5.0 AUTH packet is sent
+  - `[:ex_mqtt, :auth, :received]` - emitted when an inbound MQTT 5.0 AUTH packet is received
+  """
+
+  require Logger
+
+  @events [
+    [:ex_mqtt, :connection, :connect, :start],
+    [:ex_mqtt, :connection, :connected],
+    [:ex_mqtt, :connection, :disconnected],
+    [:ex_mqtt, :connection, :reconnect, :scheduled],
+    [:ex_mqtt, :publish, :sent],
+    [:ex_mqtt, :publish, :received],
+    [:ex_mqtt, :subscribe, :stop],
+    [:ex_mqtt, :unsubscribe, :stop],
+    [:ex_mqtt, :packet, :sent],
+    [:ex_mqtt, :packet, :received],
+    [:ex_mqtt, :auth, :sent],
+    [:ex_mqtt, :auth, :received]
+  ]
+
+  @doc """
+  Returns the list of all telemetry event names emitted by `ExMqtt`.
+  """
+  @spec events() :: [list(atom())]
+  def events, do: @events
+
+  @doc """
+  Executes a telemetry event with measurements and metadata.
+  """
+  @spec execute(list(atom()), map(), map()) :: :ok
+  def execute(event, measurements \\ %{}, metadata \\ %{}) do
+    :telemetry.execute(event, measurements, metadata)
+  end
+
+  @doc """
+  Wraps an operation in `:telemetry.span/3`.
+  """
+  @spec span(list(atom()), map(), (-> {term(), map()})) :: term()
+  def span(event_prefix, start_metadata, fun) when is_function(fun, 0) do
+    :telemetry.span(event_prefix, start_metadata, fun)
+  end
+
+  @doc """
+  Attaches a default `Logger`-based telemetry handler for debugging and observability.
+  """
+  @spec attach_default_logger(keyword()) :: :ok | {:error, :already_exists}
+  def attach_default_logger(opts \\ []) do
+    level = Keyword.get(opts, :level, :debug)
+    handler_id = Keyword.get(opts, :id, "ex_mqtt-default-logger")
+
+    :telemetry.attach_many(
+      handler_id,
+      @events,
+      &__MODULE__.handle_event/4,
+      %{level: level}
+    )
+  end
+
+  @doc """
+  Detaches the default telemetry logger handler.
+  """
+  @spec detach_default_logger(String.t()) :: :ok | {:error, :not_found}
+  def detach_default_logger(handler_id \\ "ex_mqtt-default-logger") do
+    :telemetry.detach(handler_id)
+  end
+
+  @doc false
+  def handle_event(event, measurements, metadata, %{level: level}) do
+    Logger.log(level, fn ->
+      "[ExMqtt] #{Enum.join(event, ".")} measurements=#{inspect(measurements)} metadata=#{inspect(metadata)}"
+    end)
+  end
+end
