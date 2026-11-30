@@ -2,11 +2,11 @@ defmodule ExMqtt.MixProject do
   use Mix.Project
 
   @version "0.1.0"
-  @source_url "https://github.com/Ultraluv/ex_mqtt"
+  @source_url "https://github.com/Ultraluv/ex_mqtt_uv"
 
   def project do
     [
-      app: :ex_mqtt,
+      app: :ex_mqtt_uv,
       version: @version,
       elixir: "~> 1.15",
       start_permanent: Mix.env() == :prod,
@@ -35,7 +35,7 @@ defmodule ExMqtt.MixProject do
 
   defp package do
     [
-      name: "ex_mqtt",
+      name: "ex_mqtt_uv",
       files: ~w(lib .formatter.exs mix.exs README.md CHANGELOG.md LICENSE),
       licenses: ["MIT"],
       links: %{

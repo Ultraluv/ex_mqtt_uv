@@ -18,12 +18,12 @@ Separates Sans-I/O protocol serialization, QoS state tracking, pluggable transpo
 
 ## Installation
 
-Add `ex_mqtt` to your `mix.exs` dependencies:
+Add `ex_mqtt_uv` to your `mix.exs` dependencies:
 
 ```elixir
 def deps do
   [
-    {:ex_mqtt, "~> 0.1.0"}
+    {:ex_mqtt_uv, "~> 0.1.0"}
   ]
 end
 ```
