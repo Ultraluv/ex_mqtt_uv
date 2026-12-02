@@ -2,7 +2,8 @@ defmodule ExMqtt.State.Inflight do
   @moduledoc """
   Pure functional QoS 1/2 publish state machine and packet identifier manager,
   supporting strict QoS state transitions, dual-limit flow control
-  (`min(max_inflight, server_receive_maximum)`), and periodic retry scanning.
+  (`min(max_inflight, server_receive_maximum)`), monotonic delivery timing,
+  retry counting, and periodic retry scanning.
 
   ## Outgoing QoS state transitions
   - QoS 1: `:puback_pending` --(recv PUBACK)--> completed & removed
@@ -30,13 +31,16 @@ defmodule ExMqtt.State.Inflight do
           state: outgoing_state(),
           packet: Publish.t() | Pubrel.t(),
           ack_target: ack_target(),
-          inserted_at: integer(),
+          publish_ref: term(),
+          first_sent_at: integer(),
+          last_sent_at: integer(),
+          retry_count: non_neg_integer(),
           seq: non_neg_integer()
         }
 
   @type control_entry :: %{
           type: :subscribe | :unsubscribe,
-          from: GenServer.from(),
+          from: GenServer.from() | nil,
           payload: term()
         }
 
@@ -120,13 +124,19 @@ defmodule ExMqtt.State.Inflight do
 
   # ---- Outgoing PUBLISH (QoS 1 / 2) ----
 
-  @doc "Tracks a newly sent outgoing QoS 1 or QoS 2 PUBLISH packet."
-  @spec track_outgoing_publish(t(), Publish.t(), ack_target()) ::
+  @doc """
+  Tracks a newly sent outgoing QoS 1 or QoS 2 PUBLISH packet.
+
+  Optional `opts`:
+  - `:publish_ref` - caller-provided correlation reference echoed in telemetry metadata
+  """
+  @spec track_outgoing_publish(t(), Publish.t(), ack_target(), keyword()) ::
           {:ok, t()} | {:error, :receive_maximum_exceeded | :packet_id_in_use}
   def track_outgoing_publish(
         %__MODULE__{} = state,
         %Publish{packet_id: pid, qos: qos} = packet,
-        ack_target
+        ack_target,
+        opts \\ []
       )
       when qos in [1, 2] and pid in 1..65_535 do
     cond do
@@ -145,7 +155,10 @@ defmodule ExMqtt.State.Inflight do
           state: pub_state,
           packet: packet,
           ack_target: ack_target,
-          inserted_at: System.monotonic_time(:millisecond),
+          publish_ref: Keyword.get(opts, :publish_ref),
+          first_sent_at: System.monotonic_time(),
+          last_sent_at: System.monotonic_time(:millisecond),
+          retry_count: 0,
           seq: state.next_seq
         }
 
@@ -190,7 +203,7 @@ defmodule ExMqtt.State.Inflight do
           entry
           | state: :pubcomp_pending,
             packet: %Pubrel{packet_id: pid},
-            inserted_at: System.monotonic_time(:millisecond)
+            last_sent_at: System.monotonic_time(:millisecond)
         }
 
         {:ok, :send_pubrel, updated, %{state | outgoing: Map.put(out, pid, updated)}}
@@ -244,7 +257,8 @@ defmodule ExMqtt.State.Inflight do
   # ---- Control packets (SUBSCRIBE / UNSUBSCRIBE) ----
 
   @doc "Tracks a pending SUBSCRIBE or UNSUBSCRIBE request with its payload."
-  @spec track_control(t(), 1..65_535, :subscribe | :unsubscribe, GenServer.from(), term()) :: t()
+  @spec track_control(t(), 1..65_535, :subscribe | :unsubscribe, GenServer.from() | nil, term()) ::
+          t()
   def track_control(%__MODULE__{pending_control: pc} = state, pid, type, from, payload \\ nil) do
     %{state | pending_control: Map.put(pc, pid, %{type: type, from: from, payload: payload})}
   end
@@ -266,7 +280,7 @@ defmodule ExMqtt.State.Inflight do
 
   @doc """
   Returns all unacknowledged outgoing packets ordered by original sequence number
-  for retransmission upon session resumption (`session_present: true`).
+  (without mutating retry counters).
   """
   @spec packets_to_resend(t()) :: [Publish.t() | Pubrel.t()]
   def packets_to_resend(%__MODULE__{outgoing: out}) do
@@ -277,11 +291,29 @@ defmodule ExMqtt.State.Inflight do
   end
 
   @doc """
-  Returns unacknowledged outgoing packets older than `retry_interval_ms`, ordered
-  by sequence number, and refreshes their `inserted_at` timestamps.
+  Marks all unacknowledged outgoing entries for retransmission on session resumption
+  (`session_present: true`), incrementing `retry_count` and refreshing `last_sent_at`
+  while preserving `first_sent_at`.
+
+  Returns `{[{packet, updated_entry}], updated_state}` ordered by sequence number.
+  """
+  @spec mark_all_for_resend(t(), integer()) ::
+          {[{Publish.t() | Pubrel.t(), outgoing_entry()}], t()}
+  def mark_all_for_resend(
+        %__MODULE__{outgoing: out} = state,
+        now \\ System.monotonic_time(:millisecond)
+      ) do
+    entries = out |> Map.values() |> Enum.sort_by(& &1.seq)
+    advance_retries(state, entries, now)
+  end
+
+  @doc """
+  Finds unacknowledged outgoing entries older than `retry_interval_ms`, increments
+  their `retry_count`, refreshes `last_sent_at` (preserving `first_sent_at`), and
+  returns `{[{packet, updated_entry}], updated_state}` ordered by sequence number.
   """
   @spec take_expired_for_retry(t(), pos_integer(), integer()) ::
-          {[Publish.t() | Pubrel.t()], t()}
+          {[{Publish.t() | Pubrel.t(), outgoing_entry()}], t()}
   def take_expired_for_retry(
         %__MODULE__{outgoing: out} = state,
         retry_interval_ms,
@@ -290,35 +322,42 @@ defmodule ExMqtt.State.Inflight do
     expired_entries =
       out
       |> Map.values()
-      |> Enum.filter(fn entry -> now - entry.inserted_at >= retry_interval_ms end)
+      |> Enum.filter(fn entry -> now - entry.last_sent_at >= retry_interval_ms end)
       |> Enum.sort_by(& &1.seq)
 
-    updated_out =
-      Enum.reduce(expired_entries, out, fn entry, acc ->
-        Map.put(acc, entry.packet_id, %{entry | inserted_at: now})
-      end)
-
-    {Enum.map(expired_entries, &mark_dup/1), %{state | outgoing: updated_out}}
+    advance_retries(state, expired_entries, now)
   end
 
   @doc """
-  Clears all session state (used when broker responds with `session_present: false`),
-  returning all pending sync `from` references so callers can be notified.
-  """
-  @spec clear_session(t()) :: {[GenServer.from()], t()}
-  def clear_session(%__MODULE__{outgoing: out, pending_control: pc} = state) do
-    out_callers =
-      out
-      |> Map.values()
-      |> Enum.flat_map(fn
-        %{ack_target: {:sync, from}} -> [from]
-        _ -> []
-      end)
+  Clears all session state (used when broker responds with `session_present: false`).
 
+  Returns `{dropped_outgoing_entries, dropped_control_callers, cleared_state}` where
+  `dropped_outgoing_entries` are ordered by original sequence number so the caller
+  can emit per-publish `:session_lost` terminal telemetry and notify both sync and
+  async callers.
+  """
+  @spec clear_session(t()) :: {[outgoing_entry()], [GenServer.from()], t()}
+  def clear_session(%__MODULE__{outgoing: out, pending_control: pc} = state) do
+    dropped_outgoing = out |> Map.values() |> Enum.sort_by(& &1.seq)
     ctrl_callers = pc |> Map.values() |> Enum.map(& &1.from) |> Enum.reject(&is_nil/1)
 
-    {out_callers ++ ctrl_callers,
+    {dropped_outgoing, ctrl_callers,
      %{state | outgoing: %{}, incoming_qos2: %{}, pending_control: %{}, next_seq: 1}}
+  end
+
+  defp advance_retries(%__MODULE__{outgoing: out} = state, entries, now) do
+    {pairs_rev, updated_out} =
+      Enum.reduce(entries, {[], out}, fn entry, {acc_pairs, acc_out} ->
+        updated = %{
+          entry
+          | retry_count: entry.retry_count + 1,
+            last_sent_at: now
+        }
+
+        {[{mark_dup(updated), updated} | acc_pairs], Map.put(acc_out, entry.packet_id, updated)}
+      end)
+
+    {Enum.reverse(pairs_rev), %{state | outgoing: updated_out}}
   end
 
   defp mark_dup(%{packet: %Publish{} = pub}), do: %{pub | dup: true}

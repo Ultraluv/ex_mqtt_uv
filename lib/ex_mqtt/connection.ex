@@ -411,10 +411,12 @@ defmodule ExMqtt.Connection do
         %{retry_interval: interval} = data
       )
       when is_integer(interval) and interval > 0 do
-    {packets, inflight} = Inflight.take_expired_for_retry(data.inflight, interval)
+    {retries, inflight} = Inflight.take_expired_for_retry(data.inflight, interval)
 
-    Enum.each(packets, fn pkt ->
-      _ = send_packet(data, pkt)
+    Enum.each(retries, fn {pkt, entry} ->
+      if send_packet(data, pkt) == :ok do
+        emit_publish_retry(data, pkt, entry, :retry_interval)
+      end
     end)
 
     {:keep_state, %{data | inflight: inflight}, retry_timer_action(data)}
@@ -462,6 +464,7 @@ defmodule ExMqtt.Connection do
     qos = Keyword.get(opts, :qos, 0)
     retain = Keyword.get(opts, :retain, false)
     props = Keyword.get(opts, :properties, %{})
+    publish_ref = Keyword.get(opts, :publish_ref)
 
     {wire_topic, wire_props, next_topic_alias} = maybe_apply_outbound_alias(data, topic, props)
 
@@ -479,7 +482,7 @@ defmodule ExMqtt.Connection do
 
         case send_packet(data, packet) do
           :ok ->
-            emit_publish_sent(data, topic, wire_topic, 0, payload)
+            emit_publish_sent(data, topic, wire_topic, 0, payload, nil, publish_ref)
 
             {:keep_state, %{data | topic_alias: next_topic_alias},
              [{:reply, from, :ok} | keep_alive_action(data)]}
@@ -516,9 +519,14 @@ defmodule ExMqtt.Connection do
                properties: wire_props
              },
              {:ok, inflight2} <-
-               Inflight.track_outgoing_publish(inflight1, stored_packet, ack_target),
+               Inflight.track_outgoing_publish(
+                 inflight1,
+                 stored_packet,
+                 ack_target,
+                 publish_ref: publish_ref
+               ),
              :ok <- send_packet(data, wire_packet) do
-          emit_publish_sent(data, topic, wire_topic, q, payload)
+          emit_publish_sent(data, topic, wire_topic, q, payload, pid, publish_ref)
 
           reply_actions =
             case mode do
@@ -665,19 +673,29 @@ defmodule ExMqtt.Connection do
         _ -> data.inflight
       end
 
-    {cancelled_callers, inflight, subs, resubscribe_list} =
+    {dropped_outgoing, dropped_ctrl_callers, inflight, subs, resubscribe_list, outcome} =
       if connack.session_present do
-        {[], inflight, data.subscriptions, []}
+        {[], [], inflight, data.subscriptions, [], :resumed}
       else
-        {callers, cleared} = Inflight.clear_session(inflight)
+        {dropped_out, ctrl_callers, cleared} = Inflight.clear_session(inflight)
 
         if data.auto_resubscribe and map_size(data.subscriptions) > 0 do
-          {callers, cleared, data.subscriptions, Map.values(data.subscriptions)}
+          {dropped_out, ctrl_callers, cleared, data.subscriptions, Map.values(data.subscriptions),
+           :new_session}
         else
-          {callers, cleared, %{}, []}
+          {dropped_out, ctrl_callers, cleared, %{}, [], :new_session}
         end
       end
 
+    {resend_pairs, inflight} =
+      if connack.session_present do
+        Inflight.mark_all_for_resend(inflight)
+      else
+        {[], inflight}
+      end
+
+    inflight_retained = Inflight.outgoing_count(inflight)
+    inflight_dropped = length(dropped_outgoing)
     connect_from = data.connect_from
 
     data = %{
@@ -693,11 +711,29 @@ defmodule ExMqtt.Connection do
         reconnect_attempts: 0
     }
 
-    if connack.session_present do
-      Enum.each(Inflight.packets_to_resend(data.inflight), fn pkt ->
-        _ = send_packet(data, pkt)
+    Telemetry.execute(
+      [:ex_mqtt, :connection, :connected],
+      %{
+        count: 1,
+        inflight_retained: inflight_retained,
+        inflight_dropped: inflight_dropped
+      },
+      telemetry_meta(data, %{
+        session_present: connack.session_present,
+        outcome: outcome
+      })
+    )
+
+    dropped_actions =
+      Enum.flat_map(dropped_outgoing, fn entry ->
+        finalize_outgoing(data, entry, :session_lost, nil, nil)
       end)
-    end
+
+    Enum.each(resend_pairs, fn {pkt, entry} ->
+      if send_packet(data, pkt) == :ok do
+        emit_publish_retry(data, pkt, entry, :session_resumed)
+      end
+    end)
 
     data =
       if resubscribe_list != [] do
@@ -725,18 +761,14 @@ defmodule ExMqtt.Connection do
 
     data = notify_connect(data, connack)
 
-    Telemetry.execute(
-      [:ex_mqtt, :connection, :connected],
-      %{count: 1},
-      telemetry_meta(data, %{session_present: connack.session_present})
-    )
+    ctrl_cancel_replies =
+      Enum.map(dropped_ctrl_callers, &{:reply, &1, {:error, :session_lost}})
 
-    cancel_replies = Enum.map(cancelled_callers, &{:reply, &1, {:error, :session_cleared}})
     connect_reply = maybe_reply(connect_from, {:ok, connack})
 
     {:next_state, :connected, data,
      [{{:timeout, :connect_timeout}, :cancel} | keep_alive_action(data)] ++
-       retry_timer_action(data) ++ connect_reply ++ cancel_replies}
+       retry_timer_action(data) ++ connect_reply ++ dropped_actions ++ ctrl_cancel_replies}
   end
 
   defp handle_packet(%Connack{reason_code: rc}, :connecting, data) do
@@ -801,10 +833,12 @@ defmodule ExMqtt.Connection do
   defp handle_packet(%Puback{packet_id: pid, reason_code: rc}, :connected, data) do
     case Inflight.ack_puback(data.inflight, pid) do
       {:ok, entry, inflight} ->
-        actions = complete_outgoing_ack(entry.ack_target, :puback, pid, rc)
+        result = if ReasonCode.error?(rc), do: :rejected, else: :acknowledged
+        actions = finalize_outgoing(data, entry, result, :puback, rc)
         {:keep_state, %{data | inflight: inflight}, actions}
 
-      {:error, _} ->
+      {:error, reason} ->
+        emit_unexpected_ack(data, :puback, pid, reason, rc)
         {:keep_state, data, []}
     end
   end
@@ -814,14 +848,15 @@ defmodule ExMqtt.Connection do
 
     case Inflight.ack_pubrec(data.inflight, pid, error?) do
       {:ok, :aborted, entry, inflight} ->
-        actions = complete_outgoing_ack(entry.ack_target, :pubrec, pid, rc)
+        actions = finalize_outgoing(data, entry, :rejected, :pubrec, rc)
         {:keep_state, %{data | inflight: inflight}, actions}
 
       {:ok, :send_pubrel, _entry, inflight} ->
         _ = send_packet(data, %Pubrel{packet_id: pid})
         {:keep_state, %{data | inflight: inflight}, []}
 
-      {:error, _} ->
+      {:error, reason} ->
+        emit_unexpected_ack(data, :pubrec, pid, reason, rc)
         {:keep_state, data, []}
     end
   end
@@ -851,10 +886,12 @@ defmodule ExMqtt.Connection do
   defp handle_packet(%Pubcomp{packet_id: pid, reason_code: rc}, :connected, data) do
     case Inflight.ack_pubcomp(data.inflight, pid) do
       {:ok, entry, inflight} ->
-        actions = complete_outgoing_ack(entry.ack_target, :pubcomp, pid, rc)
+        result = if ReasonCode.error?(rc), do: :rejected, else: :acknowledged
+        actions = finalize_outgoing(data, entry, result, :pubcomp, rc)
         {:keep_state, %{data | inflight: inflight}, actions}
 
-      {:error, _} ->
+      {:error, reason} ->
+        emit_unexpected_ack(data, :pubcomp, pid, reason, rc)
         {:keep_state, data, []}
     end
   end
@@ -916,27 +953,70 @@ defmodule ExMqtt.Connection do
     handle_protocol_disconnect(:protocol_error, data)
   end
 
-  # ---- Outgoing ACK completion (sync vs async) ----
+  # ---- Single Outgoing Publish Finalizer (Telemetry + Caller Notification) ----
 
-  defp complete_outgoing_ack({:sync, from}, _ack_type, _pid, rc) do
-    reply = if ReasonCode.error?(rc), do: {:error, rc}, else: :ok
-    [{:reply, from, reply}]
+  defp finalize_outgoing(data, entry, result, ack_type, reason_code) do
+    duration = System.monotonic_time() - entry.first_sent_at
+
+    Telemetry.execute(
+      [:ex_mqtt, :publish, :stop],
+      %{duration: duration, retry_count: entry.retry_count},
+      telemetry_meta(data, %{
+        packet_id: entry.packet_id,
+        qos: entry.qos,
+        result: result,
+        reason_code: reason_code,
+        ack_type: ack_type,
+        publish_ref: entry.publish_ref
+      })
+    )
+
+    notify_outgoing_caller(entry.ack_target, result, ack_type, entry.packet_id, reason_code)
   end
 
-  defp complete_outgoing_ack({:async, _caller_pid, cb}, _ack_type, pid, rc)
+  defp notify_outgoing_caller({:sync, from}, :acknowledged, _ack_type, _pid, _rc) do
+    [{:reply, from, :ok}]
+  end
+
+  defp notify_outgoing_caller({:sync, from}, :rejected, _ack_type, _pid, rc) do
+    [{:reply, from, {:error, rc}}]
+  end
+
+  defp notify_outgoing_caller({:sync, from}, :session_lost, _ack_type, _pid, _rc) do
+    [{:reply, from, {:error, :session_lost}}]
+  end
+
+  defp notify_outgoing_caller({:async, _caller_pid, cb}, :acknowledged, _ack_type, pid, _rc)
        when is_function(cb, 1) do
-    result = if ReasonCode.error?(rc), do: {:error, pid, rc}, else: {:ok, pid}
-    cb.(result)
+    cb.({:ok, pid})
     []
   end
 
-  defp complete_outgoing_ack({:async, caller_pid, nil}, ack_type, pid, rc)
+  defp notify_outgoing_caller({:async, _caller_pid, cb}, :rejected, _ack_type, pid, rc)
+       when is_function(cb, 1) do
+    cb.({:error, pid, rc})
+    []
+  end
+
+  defp notify_outgoing_caller({:async, _caller_pid, cb}, :session_lost, _ack_type, pid, _rc)
+       when is_function(cb, 1) do
+    cb.({:error, pid, :session_lost})
+    []
+  end
+
+  defp notify_outgoing_caller({:async, caller_pid, nil}, :session_lost, _ack_type, pid, _rc)
+       when is_pid(caller_pid) do
+    send(caller_pid, {:ex_mqtt, self(), {:publish_failed, pid, :session_lost}})
+    []
+  end
+
+  defp notify_outgoing_caller({:async, caller_pid, nil}, _result, ack_type, pid, rc)
        when is_pid(caller_pid) do
     send(caller_pid, {:ex_mqtt, self(), {ack_type, pid, rc}})
     []
   end
 
-  defp complete_outgoing_ack(_, _ack_type, _pid, _rc), do: []
+  defp notify_outgoing_caller(_, _result, _ack_type, _pid, _rc), do: []
 
   # ---- Outbound & Inbound Topic Alias Helpers ----
 
@@ -1109,7 +1189,7 @@ defmodule ExMqtt.Connection do
   defp notify_disconnect(data, reason) do
     Telemetry.execute(
       [:ex_mqtt, :connection, :disconnected],
-      %{count: 1},
+      %{count: 1, inflight_retained: Inflight.outgoing_count(data.inflight)},
       telemetry_meta(data, %{reason: reason})
     )
 
@@ -1277,11 +1357,44 @@ defmodule ExMqtt.Connection do
 
   defp maybe_schedule_reconnect(data), do: {data, []}
 
-  defp emit_publish_sent(data, topic, wire_topic, qos, payload) do
+  defp emit_publish_sent(data, topic, wire_topic, qos, payload, packet_id, publish_ref) do
     Telemetry.execute(
       [:ex_mqtt, :publish, :sent],
       %{payload_bytes: byte_size(payload)},
-      telemetry_meta(data, %{topic: topic, qos: qos, compressed: wire_topic == ""})
+      telemetry_meta(data, %{
+        topic: topic,
+        qos: qos,
+        packet_id: packet_id,
+        publish_ref: publish_ref,
+        compressed: wire_topic == ""
+      })
+    )
+  end
+
+  defp emit_publish_retry(data, pkt, entry, reason) do
+    Telemetry.execute(
+      [:ex_mqtt, :publish, :retry],
+      %{retry_count: entry.retry_count},
+      telemetry_meta(data, %{
+        packet_id: entry.packet_id,
+        qos: entry.qos,
+        packet_type: packet_name(pkt),
+        reason: reason,
+        publish_ref: entry.publish_ref
+      })
+    )
+  end
+
+  defp emit_unexpected_ack(data, ack_type, packet_id, reason, reason_code) do
+    Telemetry.execute(
+      [:ex_mqtt, :ack, :unexpected],
+      %{count: 1},
+      telemetry_meta(data, %{
+        packet_id: packet_id,
+        ack_type: ack_type,
+        reason: reason,
+        reason_code: reason_code
+      })
     )
   end
 

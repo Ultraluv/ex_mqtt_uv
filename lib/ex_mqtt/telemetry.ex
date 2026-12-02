@@ -4,15 +4,22 @@ defmodule ExMqtt.Telemetry do
 
   ## Events
 
-  ### Connection Lifecycle (`ExMqtt.Connection`)
+  ### Connection & Session Lifecycle (`ExMqtt.Connection`)
   - `[:ex_mqtt, :connection, :connect, :start]` - emitted when opening transport & sending CONNECT
-  - `[:ex_mqtt, :connection, :connected]` - emitted when CONNACK `:success` is received
-  - `[:ex_mqtt, :connection, :disconnected]` - emitted when the connection closes or is refused
+  - `[:ex_mqtt, :connection, :connected]` - emitted when CONNACK `:success` is received; includes
+    `outcome: :resumed | :new_session` in metadata and `inflight_retained` / `inflight_dropped` in measurements
+  - `[:ex_mqtt, :connection, :disconnected]` - emitted when the connection closes or is refused;
+    includes `inflight_retained` in measurements
   - `[:ex_mqtt, :connection, :reconnect, :scheduled]` - emitted when an exponential-backoff reconnect timer is scheduled
 
-  ### Messaging & Subscriptions
-  - `[:ex_mqtt, :publish, :sent]` - emitted when an outbound PUBLISH is transmitted
+  ### Messaging, Delivery Terminal States & Subscriptions
+  - `[:ex_mqtt, :publish, :sent]` - emitted when an outbound PUBLISH is first transmitted
+  - `[:ex_mqtt, :publish, :retry]` - emitted each time an in-flight QoS 1/2 PUBLISH or PUBREL is retransmitted
+  - `[:ex_mqtt, :publish, :stop]` - emitted at most once per in-flight QoS 1/2 publish upon reaching a
+    terminal state (`:acknowledged`, `:rejected`, or `:session_lost`), with `duration` (native monotonic units)
+    and `retry_count`
   - `[:ex_mqtt, :publish, :received]` - emitted when an inbound PUBLISH is delivered
+  - `[:ex_mqtt, :ack, :unexpected]` - emitted when a duplicate, unknown, or illegal-state PUBACK/PUBREC/PUBCOMP arrives
   - `[:ex_mqtt, :subscribe, :stop]` - emitted when SUBACK is received
   - `[:ex_mqtt, :unsubscribe, :stop]` - emitted when UNSUBACK is received
 
@@ -31,7 +38,10 @@ defmodule ExMqtt.Telemetry do
     [:ex_mqtt, :connection, :disconnected],
     [:ex_mqtt, :connection, :reconnect, :scheduled],
     [:ex_mqtt, :publish, :sent],
+    [:ex_mqtt, :publish, :retry],
+    [:ex_mqtt, :publish, :stop],
     [:ex_mqtt, :publish, :received],
+    [:ex_mqtt, :ack, :unexpected],
     [:ex_mqtt, :subscribe, :stop],
     [:ex_mqtt, :unsubscribe, :stop],
     [:ex_mqtt, :packet, :sent],

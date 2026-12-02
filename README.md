@@ -23,7 +23,7 @@ Add `ex_mqtt_uv` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_mqtt_uv, "~> 0.1.0"}
+    {:ex_mqtt_uv, "~> 0.1.1"}
   ]
 end
 ```

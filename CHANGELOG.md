@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.1
+
+### Added
+- QoS 1/2 delivery terminal telemetry event `[:ex_mqtt, :publish, :stop]` with monotonic `duration`, `retry_count`, `result` (`:acknowledged`, `:rejected`, `:session_lost`), raw `reason_code`, `ack_type`, and caller-supplied `:publish_ref` correlation.
+- Per-retransmission telemetry event `[:ex_mqtt, :publish, :retry]` and unexpected ACK diagnostic event `[:ex_mqtt, :ack, :unexpected]`.
+- Session outcome and in-flight counts (`outcome: :resumed | :new_session`, `inflight_retained`, `inflight_dropped`) on `[:ex_mqtt, :connection, :connected]` and `inflight_retained` on `[:ex_mqtt, :connection, :disconnected]`.
+- Explicit `:session_lost` failure delivery for both synchronous (`{:error, :session_lost}`) and asynchronous (`{:error, packet_id, :session_lost}` callback or `{:ex_mqtt, client, {:publish_failed, packet_id, :session_lost}}` message) callers when a session is not resumed.
+
 ## 0.1.0
 
 ### Added

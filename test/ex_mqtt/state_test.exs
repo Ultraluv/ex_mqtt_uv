@@ -76,7 +76,7 @@ defmodule ExMqtt.StateTest do
       now = System.monotonic_time(:millisecond)
       assert {[], state} = Inflight.take_expired_for_retry(state, 5_000, now)
 
-      assert {[%Publish{packet_id: ^id1, dup: true}], _state} =
+      assert {[{%Publish{packet_id: ^id1, dup: true}, %{retry_count: 1}}], _state} =
                Inflight.take_expired_for_retry(state, 5_000, now + 5_001)
     end
   end

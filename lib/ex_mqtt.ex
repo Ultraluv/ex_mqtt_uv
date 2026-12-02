@@ -106,6 +106,7 @@ defmodule ExMqtt do
   - `:qos` - `0`, `1`, or `2` (default `0`)
   - `:retain` - boolean (default `false`)
   - `:properties` - MQTT 5.0 PUBLISH properties map (default `%{}`)
+  - `:publish_ref` - optional caller correlation reference echoed in `:publish` telemetry events
   - `:timeout` - call timeout in ms (default `5_000`)
   """
   @spec publish(client(), String.t(), binary(), keyword()) :: :ok | {:error, term()}
@@ -187,10 +188,12 @@ defmodule ExMqtt do
 
   - For QoS 0, returns `:ok`.
   - For QoS 1/2, immediately returns `{:ok, packet_id}` once transmitted. When
-    the broker ACK arrives, either invokes `:callback` (if provided as a 1-arity
-    function receiving `{:ok, packet_id}` or `{:error, packet_id, reason_code}`)
-    or sends `{:ex_mqtt, client, {:puback | :pubcomp, packet_id, reason_code}}`
-    to the calling process.
+    the broker ACK arrives or the session is lost, either invokes `:callback`
+    (if provided as a 1-arity function receiving `{:ok, packet_id}` or
+    `{:error, packet_id, reason}`) or sends
+    `{:ex_mqtt, client, {:puback | :pubcomp | :pubrec, packet_id, reason_code}}`
+    (or `{:ex_mqtt, client, {:publish_failed, packet_id, :session_lost}}`) to
+    the calling process. Supports `:publish_ref` for telemetry correlation.
   """
   @spec publish_async(client(), String.t(), binary(), keyword()) ::
           :ok | {:ok, 1..65_535} | {:error, term()}
