@@ -76,6 +76,7 @@ defmodule ExMqtt.Connection do
     :ping_from,
     :max_packet_size,
     :server_properties,
+    telemetry_context: %{},
     reconnect_attempts: 0,
     subscriptions: %{},
     buffer: <<>>,
@@ -153,6 +154,7 @@ defmodule ExMqtt.Connection do
       owner: Keyword.get(opts, :owner),
       handler_mod: handler_mod,
       handler_state: handler_state,
+      telemetry_context: Telemetry.normalize_context(Keyword.get(opts, :telemetry_context)),
       inflight: Inflight.new(max_inflight: max_inflight),
       topic_alias: TopicAlias.new(client_topic_alias_max, 0)
     }
@@ -1399,16 +1401,19 @@ defmodule ExMqtt.Connection do
   end
 
   defp telemetry_meta(data, extra \\ %{}) do
-    Map.merge(
-      %{
-        client_id: data.client_id,
-        host: data.host,
-        port: data.port,
-        transport: data.transport,
-        protocol_version: data.protocol_version
-      },
-      extra
-    )
+    native =
+      Map.merge(
+        %{
+          client_id: data.client_id,
+          host: data.host,
+          port: data.port,
+          transport: data.transport,
+          protocol_version: data.protocol_version
+        },
+        extra
+      )
+
+    Telemetry.merge_context(data.telemetry_context, native)
   end
 
   defp packet_name(%mod{}) do

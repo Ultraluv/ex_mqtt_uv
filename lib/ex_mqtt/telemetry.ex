@@ -57,6 +57,35 @@ defmodule ExMqtt.Telemetry do
   def events, do: @events
 
   @doc """
+  Normalizes an optional caller-supplied `telemetry_context` map to flat scalar values.
+  """
+  @spec normalize_context(term()) :: map()
+  def normalize_context(ctx) when is_map(ctx) and not is_struct(ctx) do
+    for {k, v} <- ctx,
+        is_atom(k) or is_binary(k),
+        is_binary(v) or is_atom(v) or is_number(v) or is_boolean(v),
+        into: %{} do
+      {k, v}
+    end
+  end
+
+  def normalize_context(_), do: %{}
+
+  @doc """
+  Merges caller `telemetry_context` underneath library `metadata` so native keys cannot be overwritten.
+  """
+  @spec merge_context(map() | nil, map()) :: map()
+  def merge_context(nil, metadata), do: metadata
+
+  def merge_context(context, metadata) when is_map(context) and map_size(context) == 0,
+    do: metadata
+
+  def merge_context(context, metadata) when is_map(context) and is_map(metadata),
+    do: Map.merge(context, metadata)
+
+  def merge_context(_, metadata), do: metadata
+
+  @doc """
   Executes a telemetry event with measurements and metadata.
   """
   @spec execute(list(atom()), map(), map()) :: :ok

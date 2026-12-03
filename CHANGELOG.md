@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.2
+
+### Added
+- Optional `telemetry_context: map()` on `ExMqtt.start_link/1` / `ExMqtt.Connection.start_link/1` for attaching flat scalar correlation metadata to all `ExMqtt.Telemetry` events without allowing caller context to overwrite native library keys.
+
 ## 0.1.1
 
 ### Added

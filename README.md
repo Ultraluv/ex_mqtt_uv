@@ -23,7 +23,7 @@ Add `ex_mqtt_uv` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_mqtt_uv, "~> 0.1.1"}
+    {:ex_mqtt_uv, "~> 0.1.2"}
   ]
 end
 ```
@@ -98,6 +98,8 @@ ExMqtt.Telemetry.attach_default_logger(level: :info)
 ```
 
 Or attach your own handler to `ExMqtt.Telemetry.events/0`.
+
+Pass an optional flat scalar `telemetry_context: %{...}` map to `ExMqtt.start_link/1` / `ExMqtt.Connection.start_link/1` to attach low-cardinality correlation metadata (e.g. `channel_id`, `config_revision`) to all emitted events without overwriting native library keys (`client_id`, `host`, `port`, `outcome`, `result`, etc.).
 
 ## Development, Fuzzing & Examples
 
