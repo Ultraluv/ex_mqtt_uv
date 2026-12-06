@@ -23,7 +23,7 @@ Add `ex_mqtt_uv` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_mqtt_uv, "~> 0.1.2"}
+    {:ex_mqtt_uv, "~> 0.1.3"}
   ]
 end
 ```
@@ -100,6 +100,8 @@ ExMqtt.Telemetry.attach_default_logger(level: :info)
 Or attach your own handler to `ExMqtt.Telemetry.events/0`.
 
 Pass an optional flat scalar `telemetry_context: %{...}` map to `ExMqtt.start_link/1` / `ExMqtt.Connection.start_link/1` to attach low-cardinality correlation metadata (e.g. `channel_id`, `config_revision`) to all emitted events without overwriting native library keys (`client_id`, `host`, `port`, `outcome`, `result`, etc.).
+
+Raw wire frame capture (`[:ex_mqtt, :raw_frame]`) is disabled by default (`false`). Enable on demand via `ExMqtt.Telemetry.set_raw_frame(true)` or bind capture lifetime to a local sniffer process with `ExMqtt.Telemetry.set_raw_frame_owner(pid)`. `CONNECT`, `CONNACK`, `AUTH`, and malformed packets are automatically redacted (`bytes: :redacted, redacted?: true`).
 
 ## Development, Fuzzing & Examples
 

@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.3
+
+### Added
+- Default-off, opt-in raw wire frame telemetry `[:ex_mqtt, :raw_frame]` controlled via `ExMqtt.Telemetry.set_raw_frame/1` and `ExMqtt.Telemetry.set_raw_frame_owner/1`, automatically redacting `CONNECT`, `CONNACK` (including MQTT 5 enhanced auth), `AUTH`, and malformed packets (`bytes: :redacted, redacted?: true`) while merging `telemetry_context`.
+
 ## 0.1.2
 
 ### Added

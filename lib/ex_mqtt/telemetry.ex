@@ -33,6 +33,7 @@ defmodule ExMqtt.Telemetry do
   require Logger
 
   @events [
+    [:ex_mqtt, :raw_frame],
     [:ex_mqtt, :connection, :connect, :start],
     [:ex_mqtt, :connection, :connected],
     [:ex_mqtt, :connection, :disconnected],
@@ -111,7 +112,7 @@ defmodule ExMqtt.Telemetry do
 
     :telemetry.attach_many(
       handler_id,
-      @events,
+      @events -- [[:ex_mqtt, :raw_frame]],
       &__MODULE__.handle_event/4,
       %{level: level}
     )
@@ -131,4 +132,54 @@ defmodule ExMqtt.Telemetry do
       "[ExMqtt] #{Enum.join(event, ".")} measurements=#{inspect(measurements)} metadata=#{inspect(metadata)}"
     end)
   end
+
+  @doc "Enables or disables raw frame telemetry for this library at runtime (default: false)."
+  def set_raw_frame(enabled) when is_boolean(enabled) do
+    :persistent_term.put({__MODULE__, :raw_frame}, enabled)
+  end
+
+  @doc "Enables raw frame telemetry while the given local capture process is alive."
+  def set_raw_frame_owner(owner) when is_pid(owner) and node(owner) == node() do
+    :persistent_term.put({__MODULE__, :raw_frame_owner}, owner)
+  end
+
+  def set_raw_frame_owner(nil) do
+    :persistent_term.erase({__MODULE__, :raw_frame_owner})
+    :ok
+  end
+
+  @doc false
+  def raw_frame_enabled? do
+    :persistent_term.get({__MODULE__, :raw_frame}, false) or
+      case :persistent_term.get({__MODULE__, :raw_frame_owner}, nil) do
+        nil -> false
+        pid -> Process.alive?(pid)
+      end
+  end
+
+  @doc false
+  def raw_frame(direction, transport, data, context) do
+    if raw_frame_enabled?() do
+      bytes = IO.iodata_to_binary(data)
+      redacted? = sensitive_packet?(bytes)
+      event = [:ex_mqtt, :raw_frame]
+      measurements = %{byte_size: byte_size(bytes)}
+
+      metadata = %{
+        direction: direction,
+        transport: transport,
+        bytes: if(redacted?, do: :redacted, else: bytes),
+        redacted?: redacted?,
+        summary: nil
+      }
+
+      execute(event, measurements, merge_context(context, metadata))
+    end
+
+    :ok
+  end
+
+  # MQTT 5 can also carry enhanced authentication data in CONNACK.
+  defp sensitive_packet?(<<type::4, _flags::4, _::binary>>), do: type in [1, 2, 15]
+  defp sensitive_packet?(_), do: true
 end

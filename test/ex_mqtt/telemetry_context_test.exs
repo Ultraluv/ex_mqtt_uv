@@ -22,6 +22,7 @@ defmodule ExMqtt.TelemetryContextTest do
       Task.async(fn ->
         {:ok, sock} = :gen_tcp.accept(listen, 2_000)
         {:ok, _connect_pkt} = :gen_tcp.recv(sock, 0, 2_000)
+
         # MQTT 5.0 CONNACK: packet type 2 (0x20), remaining len 3, flags 0, reason 0 (success), props len 0
         :ok = :gen_tcp.send(sock, <<0x20, 0x03, 0x00, 0x00, 0x00>>)
         Process.sleep(100)
@@ -43,7 +44,30 @@ defmodule ExMqtt.TelemetryContextTest do
 
     on_exit(fn -> if Process.alive?(conn), do: :gen_statem.stop(conn) end)
 
+    Telemetry.set_raw_frame_owner(self())
+    on_exit(fn -> Telemetry.set_raw_frame_owner(nil) end)
+
     assert {:ok, _} = ExMqtt.connect(conn)
+
+    assert_receive {:telemetry, [:ex_mqtt, :raw_frame], %{byte_size: size},
+                    %{
+                      channel_id: "ch1",
+                      direction: :tx,
+                      transport: :tcp,
+                      bytes: :redacted,
+                      redacted?: true
+                    }}
+
+    assert size > 5
+
+    assert_receive {:telemetry, [:ex_mqtt, :raw_frame], %{byte_size: 5},
+                    %{
+                      channel_id: "ch1",
+                      direction: :rx,
+                      transport: :tcp,
+                      bytes: :redacted,
+                      redacted?: true
+                    }}
 
     assert_receive {:telemetry, [:ex_mqtt, :connection, :connected], _,
                     %{

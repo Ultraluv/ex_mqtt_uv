@@ -613,6 +613,7 @@ defmodule ExMqtt.Connection do
   defp process_incoming_bytes(state, data) do
     case Protocol.decode_all(data.buffer, data.protocol_version) do
       {:ok, packets, rest} ->
+        if Telemetry.raw_frame_enabled?(), do: capture_incoming(data.buffer, data)
         data = %{data | buffer: rest}
 
         case dispatch_packets(packets, state, data, []) do
@@ -635,6 +636,22 @@ defmodule ExMqtt.Connection do
         handle_transport_error({:protocol_error, reason}, data, [])
     end
   end
+
+  defp capture_incoming(buffer, data) do
+    case ExMqtt.Protocol.Types.deframe(buffer) do
+      {:ok, _type, _flags, _body, rest} ->
+        bytes = binary_part(buffer, 0, byte_size(buffer) - byte_size(rest))
+        Telemetry.raw_frame(:rx, capture_transport(data), bytes, data.telemetry_context)
+        capture_incoming(rest, data)
+
+      _ ->
+        :ok
+    end
+  end
+
+  defp capture_transport(%{transport: ExMqtt.Transport.TLS}), do: :tls
+  defp capture_transport(%{socket: %ExMqtt.Transport.WebSocket{raw_mod: :ssl}}), do: :tls
+  defp capture_transport(_data), do: :tcp
 
   defp dispatch_packets([], state, data, actions) do
     {:next_state, state, data, Enum.reverse(actions)}
@@ -1090,6 +1107,10 @@ defmodule ExMqtt.Connection do
          :ok <- check_max_packet_size(iodata, data.max_packet_size) do
       case data.transport.send(data.socket, iodata) do
         :ok ->
+          if Telemetry.raw_frame_enabled?() do
+            Telemetry.raw_frame(:tx, capture_transport(data), iodata, data.telemetry_context)
+          end
+
           Telemetry.execute(
             [:ex_mqtt, :packet, :sent],
             %{bytes: IO.iodata_length(iodata)},
