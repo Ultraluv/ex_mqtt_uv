@@ -158,10 +158,10 @@ defmodule ExMqtt.Telemetry do
   end
 
   @doc false
-  def raw_frame(direction, transport, data, context) do
+  def raw_frame(direction, transport, data, context, opts \\ []) do
     if raw_frame_enabled?() do
       bytes = IO.iodata_to_binary(data)
-      redacted? = sensitive_packet?(bytes)
+      redacted? = Keyword.get(opts, :redacted?, false) or sensitive_packet?(bytes)
       event = [:ex_mqtt, :raw_frame]
       measurements = %{byte_size: byte_size(bytes)}
 

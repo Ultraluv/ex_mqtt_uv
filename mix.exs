@@ -1,7 +1,7 @@
 defmodule ExMqtt.MixProject do
   use Mix.Project
 
-  @version "0.1.3"
+  @version "0.1.4"
   @source_url "https://github.com/Ultraluv/ex_mqtt_uv"
 
   def project do
@@ -57,6 +57,7 @@ defmodule ExMqtt.MixProject do
           ExMqtt.Connection,
           ExMqtt.Handler,
           ExMqtt.URI,
+          ExMqtt.TopicFilter,
           ExMqtt.Secret,
           ExMqtt.Telemetry
         ],

@@ -350,17 +350,19 @@ defmodule ExMqtt.Connection do
     _ = send_packet(data, %Disconnect{reason_code: reason_code, properties: props})
     ping_reply = maybe_reply(data.ping_from, {:error, :disconnected})
     data = close_socket(%{data | reconnect: false, ping_from: nil})
+    {data, inflight_actions} = drain_inflight_on_disconnect(data, true)
     data = notify_disconnect(data, reason_code)
 
     {:next_state, :disconnected, data,
      [cancel_keep_alive(), cancel_ping_timeout(), cancel_retry_timer(), {:reply, from, :ok}] ++
-       ping_reply}
+       ping_reply ++ inflight_actions}
   end
 
   def handle_event({:call, from}, {:disconnect, _opts}, _state, data) do
     connect_reply = maybe_reply(data.connect_from, {:error, :disconnected})
     ping_reply = maybe_reply(data.ping_from, {:error, :disconnected})
     data = close_socket(%{data | reconnect: false, connect_from: nil, ping_from: nil})
+    {data, inflight_actions} = drain_inflight_on_disconnect(data, true)
 
     {:next_state, :disconnected, data,
      [
@@ -368,7 +370,7 @@ defmodule ExMqtt.Connection do
        {{:timeout, :connect_timeout}, :cancel},
        cancel_retry_timer(),
        {:reply, from, :ok}
-     ] ++ connect_reply ++ ping_reply}
+     ] ++ connect_reply ++ ping_reply ++ inflight_actions}
   end
 
   def handle_event({:call, from}, _req, state, _data) when state != :connected do
@@ -380,6 +382,7 @@ defmodule ExMqtt.Connection do
   def handle_event({:timeout, :connect_timeout}, :connack_timeout, :connecting, data) do
     reply_actions = maybe_reply(data.connect_from, {:error, :connect_timeout})
     data = close_socket(%{data | connect_from: nil})
+    data = notify_disconnect(data, :connect_timeout)
     {data, reconnect_actions} = maybe_schedule_reconnect(data)
     {:next_state, :disconnected, data, reply_actions ++ reconnect_actions}
   end
@@ -605,6 +608,7 @@ defmodule ExMqtt.Connection do
     else
       reply_actions = maybe_reply(data.connect_from, {:error, reason})
       data = close_socket(%{data | connect_from: nil})
+      data = notify_disconnect(data, reason)
       {data, reconnect_actions} = maybe_schedule_reconnect(data)
       {:next_state, :disconnected, data, reply_actions ++ reconnect_actions}
     end
@@ -633,6 +637,12 @@ defmodule ExMqtt.Connection do
         end
 
       {:error, reason} ->
+        if Telemetry.raw_frame_enabled?() and data.buffer != <<>> do
+          Telemetry.raw_frame(:rx, capture_transport(data), data.buffer, data.telemetry_context,
+            redacted?: true
+          )
+        end
+
         handle_transport_error({:protocol_error, reason}, data, [])
     end
   end
@@ -960,12 +970,15 @@ defmodule ExMqtt.Connection do
   end
 
   defp handle_packet(%Disconnect{reason_code: rc}, :connected, data) do
-    data = close_socket(data)
+    ping_reply = maybe_reply(data.ping_from, {:error, :disconnected})
+    data = close_socket(%{data | ping_from: nil})
+    {data, inflight_actions} = drain_inflight_on_disconnect(data, false)
     data = notify_disconnect(data, {:server_disconnect, rc})
     {data, reconnect_actions} = maybe_schedule_reconnect(data)
 
     {:next_state, :disconnected, data,
-     [cancel_keep_alive(), cancel_ping_timeout(), cancel_retry_timer()] ++ reconnect_actions}
+     [cancel_keep_alive(), cancel_ping_timeout(), cancel_retry_timer()] ++
+       ping_reply ++ inflight_actions ++ reconnect_actions}
   end
 
   defp handle_packet(_unexpected, _state, data) do
@@ -1140,18 +1153,22 @@ defmodule ExMqtt.Connection do
       _ = send_packet(data, %Disconnect{reason_code: reason})
     end
 
-    data = close_socket(data)
+    ping_reply = maybe_reply(data.ping_from, {:error, :disconnected})
+    data = close_socket(%{data | ping_from: nil})
+    {data, inflight_actions} = drain_inflight_on_disconnect(data, false)
     data = notify_disconnect(data, reason)
     {data, reconnect_actions} = maybe_schedule_reconnect(data)
 
     {:next_state, :disconnected, data,
-     [cancel_keep_alive(), cancel_ping_timeout(), cancel_retry_timer()] ++ reconnect_actions}
+     [cancel_keep_alive(), cancel_ping_timeout(), cancel_retry_timer()] ++
+       ping_reply ++ inflight_actions ++ reconnect_actions}
   end
 
   defp handle_transport_error(reason, data, extra_actions) do
     connect_reply = maybe_reply(data.connect_from, {:error, reason})
     ping_reply = maybe_reply(data.ping_from, {:error, reason})
     data = close_socket(%{data | connect_from: nil, ping_from: nil})
+    {data, inflight_actions} = drain_inflight_on_disconnect(data, false)
     data = notify_disconnect(data, reason)
     {data, reconnect_actions} = maybe_schedule_reconnect(data)
 
@@ -1161,7 +1178,26 @@ defmodule ExMqtt.Connection do
        cancel_ping_timeout(),
        cancel_retry_timer(),
        {{:timeout, :connect_timeout}, :cancel}
-     ] ++ connect_reply ++ ping_reply ++ extra_actions ++ reconnect_actions}
+     ] ++ connect_reply ++ ping_reply ++ inflight_actions ++ extra_actions ++ reconnect_actions}
+  end
+
+  defp drain_inflight_on_disconnect(data, force_clear?) do
+    if force_clear? or not data.reconnect or data.clean_start do
+      {dropped_outgoing, ctrl_callers, cleared_inflight} = Inflight.clear_session(data.inflight)
+      data = %{data | inflight: cleared_inflight}
+
+      outgoing_actions =
+        Enum.flat_map(dropped_outgoing, fn entry ->
+          finalize_outgoing(data, entry, :session_lost, nil, nil)
+        end)
+
+      control_actions = Enum.map(ctrl_callers, &{:reply, &1, {:error, :disconnected}})
+      {data, outgoing_actions ++ control_actions}
+    else
+      {ctrl_callers, updated_inflight} = Inflight.clear_control(data.inflight)
+      control_actions = Enum.map(ctrl_callers, &{:reply, &1, {:error, :disconnected}})
+      {%{data | inflight: updated_inflight}, control_actions}
+    end
   end
 
   defp close_socket(%{socket: nil} = data), do: data
@@ -1252,20 +1288,20 @@ defmodule ExMqtt.Connection do
 
   # ---- Multi-broker Failover Helpers ----
 
-  defp build_endpoints(opts) do
+  @transport_opt_whitelist [:connect_timeout, :socket_opts, :ssl_opts, :headers, :subprotocol]
+
+  @doc false
+  def build_endpoints(opts) do
     base_transport = Keyword.get(opts, :transport, TCP)
-    sanitized_opts = Keyword.drop(opts, [:password, :uri, :uris])
+    shared_transport_opts = Keyword.take(opts, @transport_opt_whitelist)
 
     list =
       cond do
         is_list(opts[:uris]) and opts[:uris] != [] ->
           Enum.map(opts[:uris], fn uri_str ->
             parsed = MqttURI.parse!(uri_str)
-
-            merged =
-              parsed
-              |> Keyword.delete(:password)
-              |> Keyword.merge(Keyword.drop(sanitized_opts, [:host, :port, :hosts]))
+            uri_transport_opts = Keyword.drop(parsed, [:username, :password])
+            merged = Keyword.merge(shared_transport_opts, uri_transport_opts)
 
             %{
               host: Keyword.fetch!(merged, :host),
@@ -1278,8 +1314,13 @@ defmodule ExMqtt.Connection do
           end)
 
         is_list(opts[:hosts]) and opts[:hosts] != [] ->
+          extra_base_opts = Keyword.take(opts, [:transport, :tls, :path])
+
           Enum.map(opts[:hosts], fn {h, p} ->
-            merged = Keyword.merge(sanitized_opts, host: h, port: p)
+            merged =
+              shared_transport_opts
+              |> Keyword.merge(extra_base_opts)
+              |> Keyword.merge(host: h, port: p)
 
             %{
               host: h,
@@ -1294,13 +1335,19 @@ defmodule ExMqtt.Connection do
         true ->
           host = Keyword.fetch!(opts, :host)
           port = Keyword.get(opts, :port, default_port(base_transport, opts))
+          extra_base_opts = Keyword.take(opts, [:transport, :tls, :path])
+
+          merged =
+            shared_transport_opts
+            |> Keyword.merge(extra_base_opts)
+            |> Keyword.merge(host: host, port: port)
 
           [
             %{
               host: host,
               port: port,
               transport: base_transport,
-              transport_opts: Keyword.put(sanitized_opts, :port, port),
+              transport_opts: merged,
               username: nil,
               password: nil
             }

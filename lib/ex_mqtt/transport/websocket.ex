@@ -43,7 +43,9 @@ defmodule ExMqtt.Transport.WebSocket do
     raw_mod = if tls?, do: :ssl, else: :gen_tcp
 
     extra_sock_opts =
-      if tls?, do: Keyword.get(opts, :ssl_opts, []), else: Keyword.get(opts, :socket_opts, [])
+      if tls?,
+        do: opts |> Keyword.get(:ssl_opts, []) |> ExMqtt.Transport.TLS.resolve_ssl_opts(),
+        else: Keyword.get(opts, :socket_opts, [])
 
     base_opts = [:binary, active: false, packet: :raw, nodelay: true]
 

@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.1.4
+
+### Added
+- `ExMqtt.TopicFilter` (`match?/2`, `valid_filter?/1`, `valid_topic?/1`) implementing MQTT 3.1.1 / 5.0 §4.7 topic filter validation and wildcard matching (including `+`, `#`, empty levels, and `$` system topic rules).
+- Secure TLS defaults in `ExMqtt.Transport.TLS` and `ExMqtt.Transport.WebSocket` (`wss://`): when `:verify` and CA options are omitted, defaults to `verify: :verify_peer` with `:public_key.cacerts_get()` while preserving explicit overrides such as `ssl_opts: [verify: :verify_none]`.
+
+### Fixed
+- Drained pending in-flight `publish` and `subscribe`/`unsubscribe` calls on disconnect (`disconnect/2`, server `DISCONNECT`, protocol disconnect, and transport error): when `reconnect: false`, `clean_start: true`, or explicitly disconnecting, immediately finalizes outgoing publishes with `:session_lost` (emitting `[:ex_mqtt, :publish, :stop]`) and replies `{:error, :disconnected}` to pending control callers; when `reconnect: true` and `clean_start: false`, retains outgoing publishes for session resumption while replying `{:error, :disconnected}` to invalidated control callers.
+- Emitted `[:ex_mqtt, :connection, :disconnected]` telemetry and owner/handler notifications on TCP/TLS/WebSocket connect failures (after failover exhaustion) and `:connack_timeout`.
+- Emitted redacted `:rx` `[:ex_mqtt, :raw_frame]` telemetry (`bytes: :redacted, redacted?: true`) when malformed incoming bytes fail decoding.
+- Whitelisted shared transport options in multi-URI `uris:` failover so top-level `:transport`/`:tls`/`:path` cannot override per-URI schemes and connection-level options (`:owner`, `:handler`, `:will`, `:telemetry_context`) are not leaked into `transport_opts`.
+
 ## 0.1.3
 
 ### Added

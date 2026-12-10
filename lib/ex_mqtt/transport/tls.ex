@@ -13,10 +13,40 @@ defmodule ExMqtt.Transport.TLS do
     host = opts |> Keyword.fetch!(:host) |> to_charlist()
     port = Keyword.get(opts, :port, @default_port)
     timeout = Keyword.get(opts, :connect_timeout, @default_timeout)
-    ssl_opts = Keyword.get(opts, :ssl_opts, [])
+    ssl_opts = opts |> Keyword.get(:ssl_opts, []) |> resolve_ssl_opts()
 
     base_opts = [:binary, active: false, packet: :raw, nodelay: true]
     :ssl.connect(host, port, base_opts ++ ssl_opts, timeout)
+  end
+
+  @doc false
+  @spec resolve_ssl_opts(keyword()) :: keyword()
+  def resolve_ssl_opts(ssl_opts) when is_list(ssl_opts) do
+    has_verify? = Keyword.has_key?(ssl_opts, :verify)
+    has_ca? = Keyword.has_key?(ssl_opts, :cacerts) or Keyword.has_key?(ssl_opts, :cacertfile)
+
+    cond do
+      has_verify? ->
+        ssl_opts
+
+      has_ca? ->
+        Keyword.put(ssl_opts, :verify, :verify_peer)
+
+      true ->
+        default_ca_opts() ++ [verify: :verify_peer] ++ ssl_opts
+    end
+  end
+
+  defp default_ca_opts do
+    if function_exported?(:public_key, :cacerts_get, 0) do
+      try do
+        [cacerts: :public_key.cacerts_get()]
+      rescue
+        _ -> []
+      end
+    else
+      []
+    end
   end
 
   @impl true

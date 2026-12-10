@@ -329,6 +329,16 @@ defmodule ExMqtt.State.Inflight do
   end
 
   @doc """
+  Clears all pending SUBSCRIBE/UNSUBSCRIBE control requests while retaining outgoing QoS 1/2
+  publishes (used when disconnecting with `reconnect: true` and `clean_start: false`).
+  """
+  @spec clear_control(t()) :: {[GenServer.from()], t()}
+  def clear_control(%__MODULE__{pending_control: pc} = state) do
+    ctrl_callers = pc |> Map.values() |> Enum.map(& &1.from) |> Enum.reject(&is_nil/1)
+    {ctrl_callers, %{state | pending_control: %{}}}
+  end
+
+  @doc """
   Clears all session state (used when broker responds with `session_present: false`).
 
   Returns `{dropped_outgoing_entries, dropped_control_callers, cleared_state}` where

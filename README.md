@@ -14,7 +14,7 @@ Separates Sans-I/O protocol serialization, QoS state tracking, pluggable transpo
   - Automatic or manual ACK mode (`auto_ack: false` with `puback/3`, `pubrec/3`, `pubrel/3`, `pubcomp/3`).
   - Exponential-backoff auto-reconnect, session resumption, `auto_resubscribe: true`, active `subscriptions/1` tracking, and multi-broker failover (`uris` / `hosts` + `shuffle_hosts`).
   - Bidirectional MQTT 5.0 Topic Alias support with automatic outbound compression (`auto_topic_alias: true`).
-- **Security & Observability**: Zero-arity closure password redaction (`ExMqtt.Secret`) and `:telemetry ~> 1.4` instrumentation (`ExMqtt.Telemetry`).
+- **Security & Observability**: Zero-arity closure password redaction (`ExMqtt.Secret`), default system-CA TLS verification (`verify: :verify_peer` + `:public_key.cacerts_get()`), MQTT §4.7 topic filter matcher (`ExMqtt.TopicFilter`), and `:telemetry ~> 1.4` instrumentation (`ExMqtt.Telemetry`).
 
 ## Installation
 
@@ -23,7 +23,7 @@ Add `ex_mqtt_uv` to your `mix.exs` dependencies:
 ```elixir
 def deps do
   [
-    {:ex_mqtt_uv, "~> 0.1.3"}
+    {:ex_mqtt_uv, "~> 0.1.4"}
   ]
 end
 ```
@@ -80,7 +80,7 @@ end
 
 | Layer / Feature | Modules |
 |---|---|
-| Public API, URI & Secrets | `ExMqtt`, `ExMqtt.URI`, `ExMqtt.Handler`, `ExMqtt.Secret` |
+| Public API, URI, Filters & Secrets | `ExMqtt`, `ExMqtt.URI`, `ExMqtt.TopicFilter`, `ExMqtt.Handler`, `ExMqtt.Secret` |
 | Connection State Machine | `ExMqtt.Connection` (`:gen_statem`, failover, reconnect, auto-resubscribe, keep-alive) |
 | Protocol Dispatch | `ExMqtt.Protocol`, `ExMqtt.Protocol.Codec` |
 | MQTT 3.1.1 & 5.0 Codecs | `ExMqtt.Protocol.V311`, `ExMqtt.Protocol.V5`, `ExMqtt.Protocol.{Packet, Properties, ReasonCode, Types, Varint}` |
