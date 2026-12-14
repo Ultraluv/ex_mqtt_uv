@@ -43,6 +43,7 @@ defmodule ExMqtt.Connection do
   @default_connect_timeout 5_000
   @default_reconnect_interval 1_000
   @default_reconnect_max_interval 30_000
+  @default_max_buffer_bytes 1_048_576
 
   defstruct [
     :host,
@@ -76,6 +77,7 @@ defmodule ExMqtt.Connection do
     :ping_from,
     :max_packet_size,
     :server_properties,
+    max_buffer_bytes: @default_max_buffer_bytes,
     telemetry_context: %{},
     reconnect_attempts: 0,
     subscriptions: %{},
@@ -154,6 +156,11 @@ defmodule ExMqtt.Connection do
       owner: Keyword.get(opts, :owner),
       handler_mod: handler_mod,
       handler_state: handler_state,
+      max_buffer_bytes:
+        resolve_max_buffer_bytes(
+          Keyword.get(opts, :max_buffer_bytes),
+          Map.get(connect_props, :maximum_packet_size)
+        ),
       telemetry_context: Telemetry.normalize_context(Keyword.get(opts, :telemetry_context)),
       inflight: Inflight.new(max_inflight: max_inflight),
       topic_alias: TopicAlias.new(client_topic_alias_max, 0)
@@ -439,8 +446,13 @@ defmodule ExMqtt.Connection do
         process_incoming_bytes(state, %{data | socket: new_socket, buffer: data.buffer <> chunk})
 
       {:continue, new_socket} ->
-        _ = data.transport.setopts(new_socket, active: :once)
-        {:keep_state, %{data | socket: new_socket}}
+        case data.transport.setopts(new_socket, active: :once) do
+          :ok ->
+            {:keep_state, %{data | socket: new_socket}}
+
+          {:error, reason} ->
+            handle_transport_error(reason, %{data | socket: new_socket}, [])
+        end
 
       :closed ->
         handle_transport_error(:closed, data, [])
@@ -615,37 +627,66 @@ defmodule ExMqtt.Connection do
   end
 
   defp process_incoming_bytes(state, data) do
-    case Protocol.decode_all(data.buffer, data.protocol_version) do
-      {:ok, packets, rest} ->
-        if Telemetry.raw_frame_enabled?(), do: capture_incoming(data.buffer, data)
-        data = %{data | buffer: rest}
+    if byte_size(data.buffer) > data.max_buffer_bytes do
+      if Telemetry.raw_frame_enabled?() and data.buffer != <<>> do
+        Telemetry.raw_frame(:rx, capture_transport(data), data.buffer, data.telemetry_context,
+          redacted?: true
+        )
+      end
 
-        case dispatch_packets(packets, state, data, []) do
-          {:next_state, new_state, new_data, actions} ->
-            if new_state in [:connecting, :connected] and not is_nil(new_data.socket) do
-              _ = new_data.transport.setopts(new_data.socket, active: :once)
-            end
+      handle_transport_error({:protocol_error, :buffer_overflow}, %{data | buffer: <<>>}, [])
+    else
+      case Protocol.decode_all(data.buffer, data.protocol_version) do
+        {:ok, packets, rest} ->
+          if Telemetry.raw_frame_enabled?(), do: capture_incoming(data.buffer, data)
+          data = %{data | buffer: rest}
 
-            {:next_state, new_state, new_data, actions}
+          case dispatch_packets(packets, state, data, []) do
+            {:next_state, new_state, new_data, actions} ->
+              if new_state in [:connecting, :connected] and not is_nil(new_data.socket) do
+                case new_data.transport.setopts(new_data.socket, active: :once) do
+                  :ok ->
+                    {:next_state, new_state, new_data, actions}
 
-          {:keep_state, new_data, actions} ->
-            if not is_nil(new_data.socket) do
-              _ = new_data.transport.setopts(new_data.socket, active: :once)
-            end
+                  {:error, reason} ->
+                    handle_transport_error(reason, new_data, actions)
+                end
+              else
+                {:next_state, new_state, new_data, actions}
+              end
 
-            {:keep_state, new_data, actions}
-        end
+            {:keep_state, new_data, actions} ->
+              if not is_nil(new_data.socket) do
+                case new_data.transport.setopts(new_data.socket, active: :once) do
+                  :ok ->
+                    {:keep_state, new_data, actions}
 
-      {:error, reason} ->
-        if Telemetry.raw_frame_enabled?() and data.buffer != <<>> do
-          Telemetry.raw_frame(:rx, capture_transport(data), data.buffer, data.telemetry_context,
-            redacted?: true
-          )
-        end
+                  {:error, reason} ->
+                    handle_transport_error(reason, new_data, actions)
+                end
+              else
+                {:keep_state, new_data, actions}
+              end
+          end
 
-        handle_transport_error({:protocol_error, reason}, data, [])
+        {:error, reason} ->
+          if Telemetry.raw_frame_enabled?() and data.buffer != <<>> do
+            Telemetry.raw_frame(:rx, capture_transport(data), data.buffer, data.telemetry_context,
+              redacted?: true
+            )
+          end
+
+          handle_transport_error({:protocol_error, reason}, data, [])
+      end
     end
   end
+
+  defp resolve_max_buffer_bytes(val, _max_pkt) when is_integer(val) and val > 0, do: val
+
+  defp resolve_max_buffer_bytes(nil, max_pkt) when is_integer(max_pkt) and max_pkt > 0,
+    do: max_pkt
+
+  defp resolve_max_buffer_bytes(_val, _max_pkt), do: @default_max_buffer_bytes
 
   defp capture_incoming(buffer, data) do
     case ExMqtt.Protocol.Types.deframe(buffer) do

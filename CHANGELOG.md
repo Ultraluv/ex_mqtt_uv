@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.1.5
+
+### Fixed & Hardened
+- Checked all `transport.setopts(socket, active: :once)` return values in `ExMqtt.Connection`, immediately invoking `handle_transport_error/3` on `{:error, reason}` instead of silently stalling.
+- Added configurable `:max_buffer_bytes` (default `1_048_576`, or aligned with `:maximum_packet_size`) in `ExMqtt.Connection`, emitting redacted `:rx` `[:ex_mqtt, :raw_frame]` telemetry and closing the connection with `{:protocol_error, :buffer_overflow}` when incomplete receive buffers exceed the limit.
+
 ## 0.1.4
 
 ### Added
